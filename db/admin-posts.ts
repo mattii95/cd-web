@@ -158,7 +158,7 @@ export type EditablePost = {
   status: "borrador" | "publicado";
   publishedAt: Date | null;
   updatedAt: Date;
-  cover: { src: string; alt: string } | null;
+  cover: { id: string; src: string; alt: string } | null;
   images: Record<string, { src: string; alt: string }>; // mediaId → miniatura
 };
 
@@ -204,7 +204,10 @@ export async function getPostForEdit(id: string): Promise<EditablePost | null> {
     status: row.status,
     publishedAt: row.publishedAt,
     updatedAt: row.updatedAt,
-    cover: row.coverMediaId ? (thumb.get(row.coverMediaId) ?? null) : null,
+    cover:
+      row.coverMediaId && thumb.has(row.coverMediaId)
+        ? { id: row.coverMediaId, ...thumb.get(row.coverMediaId)! }
+        : null,
     images,
   };
 }
@@ -218,28 +221,70 @@ export async function listAllTags(): Promise<{ slug: string; name: string }[]> {
 
 export type SavePostResult =
   | { ok: true; id: string; slug: string; previousSlug: string | null; updatedAt: Date }
-  | { ok: false; reason: "slug-taken" | "stale" | "not-found" };
+  | { ok: false; reason: "slug-taken" | "stale" | "not-found" | "missing-media" | "missing-tag" };
 
 type Tx = Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0];
 
-// Las etiquetas nuevas se crean con onConflictDoNothing por slug; post_tag se reemplaza entero.
-async function replaceTags(tx: Tx, postId: string, names: string[]) {
-  await tx.delete(postTag).where(eq(postTag.postId, postId));
-  const bySlug = new Map(names.map((name) => [slugify(name), name]));
-  if (!bySlug.size) return;
-  await tx
-    .insert(tag)
-    .values([...bySlug].map(([slug, name]) => ({ slug, name })))
-    .onConflictDoNothing({ target: tag.slug });
-  const rows = await tx
+// Una etiqueta existente (por slug) que ya no está en `tag` se borró o fusionó en otra pestaña.
+// Se mira antes de escribir el post: devolver ok:false desde la transacción no la deshace.
+async function hasMissingTag(tx: Tx, input: ArticleInput): Promise<boolean> {
+  if (!input.tagSlugs.length) return false;
+  const found = await tx
     .select({ id: tag.id })
     .from(tag)
-    .where(inArray(tag.slug, [...bySlug.keys()]));
-  await tx.insert(postTag).values(rows.map((r) => ({ postId, tagId: r.id })));
+    .where(inArray(tag.slug, input.tagSlugs));
+  return found.length < input.tagSlugs.length;
+}
+
+// post_tag se reemplaza entero. Un nombre nuevo reutiliza la etiqueta cuyo slug o nombre
+// da el mismo slugify; si no hay, se crea (onConflictDoNothing por slug).
+async function replaceTags(tx: Tx, postId: string, input: ArticleInput) {
+  await tx.delete(postTag).where(eq(postTag.postId, postId));
+  const ids = new Set<string>();
+  if (input.tagSlugs.length) {
+    const rows = await tx
+      .select({ id: tag.id })
+      .from(tag)
+      .where(inArray(tag.slug, input.tagSlugs));
+    for (const r of rows) ids.add(r.id);
+  }
+  if (input.newTags.length) {
+    // La tabla es chica (decenas de filas): slugify(name) no se puede evaluar en SQL.
+    const all = await tx.select({ id: tag.id, slug: tag.slug, name: tag.name }).from(tag);
+    const byKey = new Map<string, string>();
+    for (const t of all) byKey.set(slugify(t.name), t.id);
+    for (const t of all) byKey.set(t.slug, t.id); // el slug gana sobre el nombre
+    for (const name of input.newTags) {
+      const key = slugify(name);
+      let id = byKey.get(key);
+      if (!id) {
+        const [row] = await tx
+          .insert(tag)
+          .values({ slug: key, name })
+          .onConflictDoNothing({ target: tag.slug })
+          .returning({ id: tag.id });
+        id = row?.id ?? (await tx.select({ id: tag.id }).from(tag).where(eq(tag.slug, key)))[0].id;
+        byKey.set(key, id);
+      }
+      ids.add(id);
+    }
+  }
+  if (ids.size) await tx.insert(postTag).values([...ids].map((tagId) => ({ postId, tagId })));
+}
+
+// La portada y cada imagen del cuerpo deben existir en media: el cuerpo no tiene FK
+// y una imagen borrada rompería /blog/{slug}.
+async function hasMissingMedia(tx: Tx, input: ArticleInput): Promise<boolean> {
+  const ids = new Set<string>();
+  if (input.coverMediaId) ids.add(input.coverMediaId);
+  for (const n of input.body.content) if (n.type === "image") ids.add(n.attrs.mediaId);
+  if (!ids.size) return false;
+  const found = await tx.select({ id: media.id }).from(media).where(inArray(media.id, [...ids]));
+  return found.length < ids.size;
 }
 
 // 23505 = unique_violation (drizzle envuelve el error de pg en `cause`).
-function isUniqueViolation(e: unknown): boolean {
+export function isUniqueViolation(e: unknown): boolean {
   const code = (e as { code?: string })?.code ?? (e as { cause?: { code?: string } })?.cause?.code;
   return code === "23505";
 }
@@ -251,6 +296,10 @@ export async function createPost(
 ): Promise<SavePostResult> {
   try {
     return await getDb().transaction(async (tx) => {
+      if (await hasMissingMedia(tx, input))
+        return { ok: false as const, reason: "missing-media" as const };
+      if (await hasMissingTag(tx, input))
+        return { ok: false as const, reason: "missing-tag" as const };
       const [row] = await tx
         .insert(post)
         .values({
@@ -261,12 +310,13 @@ export async function createPost(
           body: input.body,
           readingMinutes: docReadingMinutes(input.body),
           categoryId: input.categoryId,
+          coverMediaId: input.coverMediaId,
           authorId,
           status,
           publishedAt: status === "publicado" ? new Date() : null,
         })
         .returning({ id: post.id, slug: post.slug, updatedAt: post.updatedAt });
-      await replaceTags(tx, row.id, input.tags);
+      await replaceTags(tx, row.id, input);
       return { ok: true as const, id: row.id, slug: row.slug, previousSlug: null, updatedAt: row.updatedAt };
     });
   } catch (e) {
@@ -275,7 +325,7 @@ export async function createPost(
   }
 }
 
-// El slug de un post con published_at no cambia. No toca cover_media_id ni author_id.
+// El slug de un post con published_at no cambia. No toca author_id.
 export async function updatePost(
   id: string,
   input: ArticleInput,
@@ -293,6 +343,11 @@ export async function updatePost(
       if (current.updatedAt.getTime() !== expectedUpdatedAt.getTime())
         return { ok: false as const, reason: "stale" as const };
 
+      if (await hasMissingMedia(tx, input))
+        return { ok: false as const, reason: "missing-media" as const };
+      if (await hasMissingTag(tx, input))
+        return { ok: false as const, reason: "missing-tag" as const };
+
       const slug = current.publishedAt ? current.slug : input.slug;
       const updatedAt = new Date();
       await tx
@@ -305,12 +360,13 @@ export async function updatePost(
           body: input.body,
           readingMinutes: docReadingMinutes(input.body),
           categoryId: input.categoryId,
+          coverMediaId: input.coverMediaId,
           status,
           publishedAt: current.publishedAt ?? (status === "publicado" ? updatedAt : null),
           updatedAt,
         })
         .where(eq(post.id, id));
-      await replaceTags(tx, id, input.tags);
+      await replaceTags(tx, id, input);
       return {
         ok: true as const,
         id,

@@ -51,26 +51,12 @@ test("el panel no tiene el header ni el footer del sitio y es noindex con títul
 test("barra lateral: orden, ítem activo y sin ítems futuros", async ({ page }) => {
   await entrarComoAdmin(page);
   await page.goto("/admin/media");
-  await expect(nav(page).getByRole("link")).toHaveText(["Inicio", "Artículos", "Medios", "Usuarios"]);
+  await expect(nav(page).getByRole("link")).toHaveText(["Inicio", "Artículos", "Categorías", "Etiquetas", "Medios", "Comentarios", "Usuarios"]);
   await expect(nav(page).getByRole("link", { name: "Medios" })).toHaveAttribute("aria-current", "page");
   await expect(nav(page).getByRole("link", { name: "Inicio" })).not.toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("link", { name: "Ver el blog" })).toBeVisible();
-  await expect(page.getByRole("link", { name: /Categorías|SEO|Ajustes/ })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: /SEO|Ajustes/ })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Abrir menú" })).toBeHidden();
-});
-
-test("Inicio: saludo y tres accesos directos", async ({ page }) => {
-  await entrarComoAdmin(page);
-  await page.goto("/admin");
-  await expect(page.getByText("Hola, Ana")).toBeVisible();
-  const main = page.getByRole("main");
-  for (const [titulo, href] of [
-    ["Artículos", "/admin/articles"],
-    ["Medios", "/admin/media"],
-    ["Usuarios", "/admin/users"],
-  ]) {
-    await expect(main.getByRole("link", { name: new RegExp(`^${titulo}`) })).toHaveAttribute("href", href);
-  }
 });
 
 test("las rutas viejas en español responden 404 a un admin", async ({ page, consoleErrors }) => {
@@ -92,8 +78,16 @@ test("Artículos: tabla del listado y enlace a Nuevo artículo", async ({ page }
 test("Usuarios: columnas y contador", async ({ page }) => {
   await entrarComoAdmin(page);
   await page.goto("/admin/users");
-  await expect(page.getByRole("columnheader")).toHaveText(["Nombre", "Email", "Rol", "Verificado", "Alta"]);
-  await expect(page.getByText(/\d+ usuarios? registrados?/)).toBeVisible();
+  await expect(page.getByRole("columnheader")).toHaveText([
+    "Usuario",
+    "Rol",
+    "Estado",
+    "Acceso",
+    "Última actividad",
+    "Alta",
+    "Más acciones",
+  ]);
+  await expect(page.getByText(/^\d+ usuarios?$/)).toBeVisible();
 });
 
 test("menú de cuenta: nombre, rol, opciones y cerrar sesión", async ({ page }) => {

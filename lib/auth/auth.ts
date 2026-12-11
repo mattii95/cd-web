@@ -11,12 +11,15 @@ import {
   resetPasswordEmail,
   verificationEmail,
 } from "@/lib/mail/templates";
+import { getTrustedIpHeader } from "@/lib/security/env";
 import { getAuthEnv } from "./env";
 import { removeUnverifiedPassword } from "./link-guard";
+import { assertNotSuspended } from "./suspension";
 import { getSocialProvidersConfig } from "./providers";
 
 function createAuth() {
   const env = getAuthEnv();
+  const trustedIpHeader = getTrustedIpHeader();
   return betterAuth({
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
@@ -57,6 +60,14 @@ function createAuth() {
       },
     },
     databaseHooks: {
+      // Cubre email y proveedores: un bloqueado no puede crear sesión.
+      session: {
+        create: {
+          before: async (s) => {
+            await assertNotSuspended(s.userId);
+          },
+        },
+      },
       account: {
         create: {
           // Corre antes de que Better Auth marque emailVerified = true al vincular.
@@ -70,21 +81,30 @@ function createAuth() {
     user: {
       additionalFields: {
         role: { type: "string", defaultValue: "lector", input: false },
+        bannedAt: { type: "date", required: false, input: false },
       },
     },
     rateLimit: {
       enabled: true,
       storage: "database",
       customRules: {
-        "/sign-in/email": { max: 5, window: 60 },
-        "/sign-up/email": { max: 3, window: 60 },
-        "/request-password-reset": { max: 3, window: 60 },
-        "/send-verification-email": { max: 3, window: 60 },
         "/sign-in/social": { max: 10, window: 60 },
       },
     },
+    // Un bot saltearía el captcha de los formularios llamando a la API HTTP. Solo cierra el router
+    // HTTP: las Server Actions siguen entrando por `auth.api`.
+    disabledPaths: [
+      "/sign-in/email",
+      "/sign-up/email",
+      "/request-password-reset",
+      "/send-verification-email",
+    ],
     // Por defecto Better Auth solo marca Secure si BETTER_AUTH_URL es https; en producción siempre.
-    advanced: { useSecureCookies: process.env.NODE_ENV === "production" },
+    advanced: {
+      useSecureCookies: process.env.NODE_ENV === "production",
+      // Misma regla que getClientIp: solo el header de confianza.
+      ...(trustedIpHeader && { ipAddress: { ipAddressHeaders: [trustedIpHeader] } }),
+    },
     plugins: [nextCookies()],
   });
 }

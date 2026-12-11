@@ -231,7 +231,9 @@ const input = (over: Partial<ArticleInput> = {}): ArticleInput => ({
   cta: "Escribinos",
   categoryId: catId,
   body: docOf("Hola"),
-  tags: [],
+  tagSlugs: [],
+  newTags: [],
+  coverMediaId: null,
   ...over,
 });
 const fila = async (id: string) =>
@@ -247,10 +249,33 @@ const tagsDe = async (id: string) =>
     .map((r) => r.slug)
     .sort();
 
+async function subirMedia(n: number) {
+  return getDb()
+    .insert(media)
+    .values(
+      Array.from({ length: n }, (_, i) => ({
+        sha256: `cp-${i}`,
+        alt: `Alt ${i}`,
+        width: 1,
+        height: 1,
+        bytes: 1,
+        originalName: `${i}.png`,
+      })),
+    )
+    .returning();
+}
+const bodyConImagen = (mediaId: string): BlogDoc => ({
+  type: "doc",
+  content: [
+    { type: "paragraph", content: [{ type: "text", text: "Hola" }] },
+    { type: "image", attrs: { mediaId, alt: null, caption: null } },
+  ],
+});
+
 describe("createPost", () => {
   it("borrador: sin published_at, autor, minutos del cuerpo y etiquetas nuevas", async () => {
     const body = docOf(words(450));
-    const r = await createPost(input({ body, tags: ["SEO Local", "Web"] }), "borrador", "autor");
+    const r = await createPost(input({ body, newTags: ["SEO Local", "Web"] }), "borrador", "autor");
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     const row = await fila(r.id);
@@ -266,6 +291,33 @@ describe("createPost", () => {
     expect((await listAllTags()).map((t) => t.name)).toEqual(["SEO Local", "Web"]);
   });
 
+  it("con coverMediaId guarda cover_media_id", async () => {
+    const [m] = await subirMedia(1);
+    const r = await createPost(input({ coverMediaId: m.id }), "borrador", "autor");
+    expect(r.ok && (await fila(r.id)).coverMediaId).toBe(m.id);
+  });
+
+  it("con una imagen del cuerpo existente se guarda", async () => {
+    const [m] = await subirMedia(1);
+    const r = await createPost(input({ body: bodyConImagen(m.id) }), "borrador", "autor");
+    expect(r.ok).toBe(true);
+  });
+
+  it.each(["portada", "cuerpo"])(
+    "con una %s que no existe devuelve missing-media y no crea nada, ni etiquetas",
+    async (donde) => {
+      const huerfano = crypto.randomUUID();
+      const over =
+        donde === "portada"
+          ? { coverMediaId: huerfano }
+          : { body: bodyConImagen(huerfano) };
+      const r = await createPost(input({ newTags: ["Nueva"], ...over }), "borrador", "autor");
+      expect(r).toEqual({ ok: false, reason: "missing-media" });
+      expect(await getDb().select().from(post)).toHaveLength(0);
+      expect(await getDb().select().from(tag)).toHaveLength(0);
+    },
+  );
+
   it("publicado fija published_at", async () => {
     const r = await createPost(input(), "publicado", "autor");
     expect(r.ok && (await fila(r.id)).publishedAt).not.toBeNull();
@@ -273,24 +325,68 @@ describe("createPost", () => {
 
   it("slug repetido devuelve slug-taken y no crea nada, ni etiquetas", async () => {
     await crear("titulo");
-    const r = await createPost(input({ tags: ["Nueva"] }), "borrador", "autor");
+    const r = await createPost(input({ newTags: ["Nueva"] }), "borrador", "autor");
     expect(r).toEqual({ ok: false, reason: "slug-taken" });
     expect(await getDb().select().from(post)).toHaveLength(1);
     expect(await getDb().select().from(tag)).toHaveLength(0);
   });
 
-  it("reutiliza etiquetas existentes por slug", async () => {
+  it("un nombre nuevo cuyo slug ya existe reutiliza esa etiqueta", async () => {
     await getDb().insert(tag).values({ slug: "seo", name: "SEO" });
-    await createPost(input({ tags: ["seo"] }), "borrador", "autor");
+    await createPost(input({ newTags: ["seo"] }), "borrador", "autor");
     const tags = await getDb().select().from(tag);
     expect(tags).toHaveLength(1);
     expect(tags[0].name).toBe("SEO");
   });
 });
 
+describe("etiquetas por slug (SPEC 21)", () => {
+  it("renombrar una etiqueta y guardar con su slug no crea otra", async () => {
+    const db = getDb();
+    await db.insert(tag).values({ slug: "seo", name: "SEO" });
+    const c = await createPost(input({ tagSlugs: ["seo"] }), "borrador", "autor");
+    if (!c.ok) throw new Error("setup");
+    await db.update(tag).set({ name: "Posicionamiento" }).where(eq(tag.slug, "seo"));
+    const r = await updatePost(c.id, input({ tagSlugs: ["seo"] }), "borrador", c.updatedAt);
+    expect(r.ok).toBe(true);
+    expect(await db.select().from(tag)).toHaveLength(1);
+    expect(await tagsDe(c.id)).toEqual(["seo"]);
+  });
+
+  it("un nombre nuevo que coincide con el nombre de una renombrada la reutiliza", async () => {
+    const db = getDb();
+    await db.insert(tag).values({ slug: "seo", name: "Posicionamiento" });
+    const c = await createPost(input({ newTags: ["posicionamiento"] }), "borrador", "autor");
+    if (!c.ok) throw new Error("setup");
+    expect(await db.select().from(tag)).toHaveLength(1);
+    expect(await tagsDe(c.id)).toEqual(["seo"]);
+  });
+
+  it("un slug inexistente devuelve missing-tag y no cambia nada", async () => {
+    const db = getDb();
+    const c = await createPost(input({ newTags: ["a"] }), "borrador", "autor");
+    if (!c.ok) throw new Error("setup");
+    const antes = await fila(c.id);
+    const r = await updatePost(
+      c.id,
+      input({ title: "Otro", tagSlugs: ["borrada"], newTags: ["Nueva"] }),
+      "borrador",
+      c.updatedAt,
+    );
+    expect(r).toEqual({ ok: false, reason: "missing-tag" });
+    expect(await fila(c.id)).toEqual(antes);
+    expect(await tagsDe(c.id)).toEqual(["a"]);
+    expect((await db.select().from(tag)).map((t) => t.slug)).toEqual(["a"]);
+
+    const n = await createPost(input({ slug: "otro", tagSlugs: ["borrada"] }), "borrador", "autor");
+    expect(n).toEqual({ ok: false, reason: "missing-tag" });
+    expect(await db.select().from(post)).toHaveLength(1);
+  });
+});
+
 describe("updatePost", () => {
   async function borrador(slug = "titulo") {
-    const r = await createPost(input({ slug, tags: ["a", "b"] }), "borrador", "autor");
+    const r = await createPost(input({ slug, newTags: ["a", "b"] }), "borrador", "autor");
     if (!r.ok) throw new Error("setup");
     return r;
   }
@@ -299,7 +395,7 @@ describe("updatePost", () => {
     const c = await borrador();
     const r = await updatePost(
       c.id,
-      input({ title: "Nuevo", tags: ["b", "c"] }),
+      input({ title: "Nuevo", tagSlugs: ["b"], newTags: ["c"] }),
       "borrador",
       c.updatedAt,
     );
@@ -368,18 +464,48 @@ describe("updatePost", () => {
     expect((await fila(c.id)).publishedAt).toEqual(fecha);
   });
 
-  it("nunca cambia cover_media_id ni author_id", async () => {
-    const db = getDb();
-    const [m] = await db
-      .insert(media)
-      .values({ sha256: "x", alt: "Alt", width: 1, height: 1, bytes: 1, originalName: "a.png" })
-      .returning();
+  it("nunca cambia author_id", async () => {
     const c = await borrador();
-    await db.update(post).set({ coverMediaId: m.id }).where(eq(post.id, c.id));
-    const [{ updatedAt }] = await db.select({ updatedAt: post.updatedAt }).from(post);
-    await updatePost(c.id, input({ title: "Otro" }), "borrador", updatedAt);
-    expect(await fila(c.id)).toMatchObject({ coverMediaId: m.id, authorId: "autor" });
+    await updatePost(c.id, input({ title: "Otro" }), "borrador", c.updatedAt);
+    expect(await fila(c.id)).toMatchObject({ title: "Otro", authorId: "autor" });
   });
+
+  it("con coverMediaId lo cambia, y con null lo deja vacío", async () => {
+    const [m1, m2] = await subirMedia(2);
+    const c = await borrador();
+    const a = await updatePost(c.id, input({ coverMediaId: m1.id }), "borrador", c.updatedAt);
+    if (!a.ok) throw new Error("a");
+    expect((await fila(c.id)).coverMediaId).toBe(m1.id);
+    const b = await updatePost(c.id, input({ coverMediaId: m2.id }), "borrador", a.updatedAt);
+    if (!b.ok) throw new Error("b");
+    expect((await fila(c.id)).coverMediaId).toBe(m2.id);
+    const n = await updatePost(c.id, input({ coverMediaId: null }), "borrador", b.updatedAt);
+    expect(n.ok).toBe(true);
+    expect((await fila(c.id)).coverMediaId).toBeNull();
+  });
+
+  it.each(["portada", "cuerpo"])(
+    "con una %s que no existe devuelve missing-media y no cambia nada",
+    async (donde) => {
+      const c = await borrador();
+      const antes = await fila(c.id);
+      const huerfano = crypto.randomUUID();
+      const over =
+        donde === "portada"
+          ? { coverMediaId: huerfano }
+          : { body: bodyConImagen(huerfano) };
+      const r = await updatePost(
+        c.id,
+        input({ title: "Otro", newTags: ["Nueva"], ...over }),
+        "publicado",
+        c.updatedAt,
+      );
+      expect(r).toEqual({ ok: false, reason: "missing-media" });
+      expect(await fila(c.id)).toEqual(antes);
+      expect(await tagsDe(c.id)).toEqual(["a", "b"]);
+      expect((await listAllTags()).map((t) => t.name)).not.toContain("Nueva");
+    },
+  );
 });
 
 describe("getPostForEdit", () => {
@@ -399,7 +525,7 @@ describe("getPostForEdit", () => {
         { type: "image", attrs: { mediaId: m1.id, alt: null, caption: null } },
       ],
     };
-    const c = await createPost(input({ body, tags: ["Web", "SEO"] }), "borrador", "autor");
+    const c = await createPost(input({ body, newTags: ["Web", "SEO"] }), "borrador", "autor");
     if (!c.ok) throw new Error("setup");
     await db.update(post).set({ coverMediaId: m2.id }).where(eq(post.id, c.id));
 
@@ -413,7 +539,7 @@ describe("getPostForEdit", () => {
         { slug: "seo", name: "SEO" },
         { slug: "web", name: "Web" },
       ],
-      cover: { src: `/media/${m2.id}`, alt: "Dos" },
+      cover: { id: m2.id, src: `/media/${m2.id}`, alt: "Dos" },
       images: { [m1.id]: { src: `/media/${m1.id}`, alt: "Uno" } },
     });
     expect(r?.body).toEqual(body);

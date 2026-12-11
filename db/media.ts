@@ -1,5 +1,5 @@
 import "server-only";
-import { count, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, count, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import { MediaError, processImage } from "@/lib/media/process";
 import { deleteMediaFile, writeMediaFile } from "@/lib/media/storage";
 import {
@@ -41,6 +41,8 @@ export class MediaInUseError extends Error {
     this.usage = usage;
   }
 }
+
+export class MediaNotFoundError extends Error {}
 
 const toItem = (
   row: typeof media.$inferSelect,
@@ -156,8 +158,37 @@ export async function createMedia(input: {
 
 const DEFAULT_MEDIA_LIMIT = 24;
 
+export type MediaQuery = PageParams & {
+  query?: string;
+  usage?: "used" | "unused";
+};
+
+// "En uso" = portada de algún post o nodo image del cuerpo, de cualquier estado
+// (la misma regla que getUsageByMedia).
+const isUsed = sql`(
+  exists (select 1 from ${post} where ${post.coverMediaId} = ${media.id})
+  or exists (
+    select 1 from ${post} p
+    cross join lateral jsonb_array_elements(p.body->'content') el
+    where el->>'type' = 'image' and el->'attrs'->>'mediaId' = ${media.id}::text
+  )
+)`;
+
+function filterWhere({ query, usage }: Pick<MediaQuery, "query" | "usage">) {
+  const text = query?.trim();
+  // "\" es el escape por defecto de LIKE en Postgres.
+  const pattern = text ? `%${text.replace(/[\\%_]/g, "\\$&")}%` : null;
+  return and(
+    pattern
+      ? or(ilike(media.alt, pattern), ilike(media.originalName, pattern))
+      : undefined,
+    usage === "used" ? isUsed : undefined,
+    usage === "unused" ? sql`not ${isUsed}` : undefined,
+  );
+}
+
 export async function listMedia(
-  params: PageParams = {},
+  params: MediaQuery = {},
 ): Promise<Page<MediaItem>> {
   const limit = resolveLimit(params.limit, DEFAULT_MEDIA_LIMIT);
   const cursor = params.cursor ? decodeCursor(params.cursor) : null;
@@ -165,9 +196,12 @@ export async function listMedia(
     .select({ row: media, t: sql<string>`${media.createdAt}::text` })
     .from(media)
     .where(
-      cursor
-        ? sql`(${media.createdAt}, ${media.id}) < (${cursor.t}::timestamp, ${cursor.id})`
-        : undefined,
+      and(
+        cursor
+          ? sql`(${media.createdAt}, ${media.id}) < (${cursor.t}::timestamp, ${cursor.id})`
+          : undefined,
+        filterWhere(params),
+      ),
     )
     .orderBy(desc(media.createdAt), desc(media.id))
     .limit(limit + 1);
@@ -184,19 +218,42 @@ export async function listMedia(
   };
 }
 
-export async function countMedia(): Promise<number> {
-  const [r] = await getDb().select({ n: count() }).from(media);
+export async function countMedia(
+  params: Pick<MediaQuery, "query" | "usage"> = {},
+): Promise<number> {
+  const [r] = await getDb()
+    .select({ n: count() })
+    .from(media)
+    .where(filterWhere(params));
   return r.n;
 }
 
-export async function updateMediaAlt(id: string, alt: string): Promise<void> {
-  if (!alt.trim()) throw new Error("El alt no puede estar vacío");
-  await getDb().update(media).set({ alt }).where(eq(media.id, id));
+export async function updateMedia(
+  id: string,
+  input: { alt: string; originalName: string },
+): Promise<
+  { ok: true; altChanged: boolean } | { ok: false; reason: "not-found" }
+> {
+  const db = getDb();
+  const [prev] = await db
+    .select({ alt: media.alt })
+    .from(media)
+    .where(eq(media.id, id));
+  if (!prev) return { ok: false, reason: "not-found" };
+  await db
+    .update(media)
+    .set({ alt: input.alt, originalName: input.originalName })
+    .where(eq(media.id, id));
+  return { ok: true, altChanged: prev.alt !== input.alt };
 }
 
 export async function deleteMedia(id: string): Promise<void> {
   const usage = await getMediaUsage(id);
   if (usage.length) throw new MediaInUseError(usage);
-  await getDb().delete(media).where(eq(media.id, id));
+  const rows = await getDb()
+    .delete(media)
+    .where(eq(media.id, id))
+    .returning({ id: media.id });
+  if (!rows.length) throw new MediaNotFoundError();
   await deleteMediaFile(id);
 }
