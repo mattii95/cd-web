@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Editor } from "@tiptap/react";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EditablePost } from "@/db/admin-posts";
 
 const router = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }));
@@ -292,14 +292,27 @@ describe("ArticleEditor: portada", () => {
   });
 });
 
+// Los editores creados a mano dejan timers de ProseMirror (DOMObserver) pendientes:
+// sin destroy() disparan después de desmontar jsdom ("document is not defined").
+const editors: Editor[] = [];
+function track(editor: Editor) {
+  editors.push(editor);
+  return editor;
+}
+afterEach(() => {
+  for (const e of editors.splice(0)) e.destroy();
+});
+
 describe("EditorToolbar", () => {
   const onInsertImage = vi.fn();
   function setup(content: object) {
-    const editor = new Editor({
-      element: document.createElement("div"),
-      extensions: createExtensions(),
-      content,
-    });
+    const editor = track(
+      new Editor({
+        element: document.createElement("div"),
+        extensions: createExtensions(),
+        content,
+      }),
+    );
     render(<EditorToolbar editor={editor} onInsertImage={onInsertImage} />);
     return editor;
   }
@@ -374,7 +387,7 @@ describe("insertImage", () => {
   const item = { id: MID, src: `/media/${MID}`, alt: "Equipo" };
   const para = (text?: string) => ({ type: "paragraph", ...(text ? { content: [{ type: "text", text }] } : {}) });
   const make = (...content: object[]) =>
-    new Editor({ element: document.createElement("div"), extensions: createExtensions(), content: { type: "doc", content } });
+    track(new Editor({ element: document.createElement("div"), extensions: createExtensions(), content: { type: "doc", content } }));
   const types = (e: Editor) => e.getJSON().content?.map((n) => n.type);
 
   it("con el cursor en el segundo párrafo la deja después de ese párrafo, seleccionada y con alt y pie en null", () => {
